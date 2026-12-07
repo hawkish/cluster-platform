@@ -32,3 +32,68 @@ definitions:
   # reimport. The secret is reconciled from sops by k3s.nix's
   # rabbitmq-admin-password.service, so no password hash is committed here.
   existingSecret: "rabbitmq-definitions"
+
+# AMQPS with SPIFFE client certificates (NodePort 30671). The "rabbitmq-tls"
+# secret holds the broker's SPIRE-issued certificate (spiffe://home.lan/rabbitmq),
+# its key, and ca.pem (SPIRE's intermediate + the upstream root), which also
+# verifies clients. The nix repo's rabbitmq-tls.service keeps it current and
+# clears Erlang's PEM cache after each rotation, so it must exist before this
+# deploys. Clients log in with the EXTERNAL mechanism: the user name is the
+# certificate's URI SAN, e.g. spiffe://home.lan/agenda/nixos2 (users and
+# permissions reconciled by rabbitmq-admin-password.service). The plain 5672
+# listener (hardcoded by the chart) stays for the admin user.
+additionalPlugins:
+  - rabbitmq_auth_mechanism_ssl
+
+config:
+  extraConfiguration: |
+    listeners.ssl.default = 5671
+    ssl_options.cacertfile = /etc/rabbitmq-tls/ca.pem
+    ssl_options.certfile = /etc/rabbitmq-tls/cert.pem
+    ssl_options.keyfile = /etc/rabbitmq-tls/key.pem
+    ssl_options.verify = verify_peer
+    ssl_options.fail_if_no_peer_cert = true
+    ssl_options.depth = 3
+    auth_mechanisms.1 = PLAIN
+    auth_mechanisms.2 = AMQPLAIN
+    auth_mechanisms.3 = EXTERNAL
+    ssl_cert_login_from = subject_alternative_name
+    ssl_cert_login_san_type = uri
+    ssl_cert_login_san_index = 0
+
+# Directory mount (no subPath), so rotated certificates reach running pods.
+# 0440 + the chart's fsGroup 999 lets the rabbitmq user read the key.
+extraVolumes:
+  - name: rabbitmq-tls
+    secret:
+      secretName: rabbitmq-tls
+      defaultMode: 0440
+extraVolumeMounts:
+  - name: rabbitmq-tls
+    mountPath: /etc/rabbitmq-tls
+    readOnly: true
+
+extraPorts:
+  - name: amqps
+    port: 5671
+    targetPort: amqps
+    containerPort: 5671
+
+# extraPorts can't pin a nodePort (the chart's Service template has no field
+# for it), so AMQPS gets its own NodePort Service
+extraObjects:
+  - apiVersion: v1
+    kind: Service
+    metadata:
+      name: rabbitmq-amqps
+      namespace: rabbitmq
+    spec:
+      type: NodePort
+      selector:
+        app.kubernetes.io/name: rabbitmq
+        app.kubernetes.io/instance: rabbitmq
+      ports:
+        - name: amqps
+          port: 5671
+          targetPort: amqps
+          nodePort: 30671
